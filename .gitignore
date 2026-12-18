@@ -1,0 +1,25 @@
+# OS & Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Node
+node_modules/
+
+# Temporary & Build
+*.tmp
+*.log
+dist/
+build/
+
+# Liftoff Coach auto-generated runtime artifacts (regenerated automatically from game files)
+prototypes/liftoff_coach/cache/
+prototypes/liftoff_coach/logs/
+prototypes/liftoff_coach/tracks/
