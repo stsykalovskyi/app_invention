@@ -392,13 +392,17 @@ def _compute_gate_portals(
         rot = meta.get("rot")
 
         if is_micro:
-            y_cands = np.linspace(max(origin[1] + 0.08, gp[1] - 0.16), gp[1] + 0.16, 7)
-            pts_y = np.tile(gp, (len(y_cands), 1))
-            pts_y[:, 1] = y_cands
-            clrs_y = _sample_edt_trilinear(edt, origin, vs, pts_y)
-            best_yi = int(np.argmax(clrs_y))
-            if clrs_y[best_yi] > _sample_edt_trilinear(edt, origin, vs, gp[None, :])[0] + 0.03:
-                gp[1] = float(y_cands[best_yi])
+            # Never shift small hoops/gates (<= 0.60m tall, e.g. 42cm AirGatePopUpCircle01) away from dead-center!
+            gate_h = float(dims[1]) if (dims is not None and len(dims) == 3 and dims[1] > 0.05) else 1.0
+            max_y_shift = 0.0 if gate_h <= 0.60 else min(0.16, 0.20 * gate_h)
+            if max_y_shift > 0.02:
+                y_cands = np.linspace(max(origin[1] + 0.08, gp[1] - max_y_shift), gp[1] + max_y_shift, 7)
+                pts_y = np.tile(gp, (len(y_cands), 1))
+                pts_y[:, 1] = y_cands
+                clrs_y = _sample_edt_trilinear(edt, origin, vs, pts_y)
+                best_yi = int(np.argmax(clrs_y))
+                if clrs_y[best_yi] > _sample_edt_trilinear(edt, origin, vs, gp[None, :])[0] + 0.03:
+                    gp[1] = float(y_cands[best_yi])
 
         R = _euler_deg_to_rot_matrix_unity(rot[0], rot[1], rot[2]) if rot is not None else np.eye(3)
         ax_x = np.array([R[0, 0], 0.0, R[2, 0]], dtype=np.float64)
@@ -407,19 +411,22 @@ def _compute_gate_portals(
         ax_z /= max(float(np.linalg.norm(ax_z)), 1e-6)
 
         probe_d = 0.90 if is_micro else 2.0
-        def axis_openness(ax: np.ndarray) -> float:
-            samples = np.array([gp - ax * probe_d, gp - ax * (0.5 * probe_d), gp + ax * (0.5 * probe_d), gp + ax * probe_d])
-            return float(np.min(_sample_edt_trilinear(edt, origin, vs, samples)))
+        def axis_openness(ax: np.ndarray) -> Tuple[float, float]:
+            s_neg = np.array([gp - ax * probe_d, gp - ax * (0.5 * probe_d)])
+            s_pos = np.array([gp + ax * (0.5 * probe_d), gp + ax * probe_d])
+            o_neg = float(np.min(_sample_edt_trilinear(edt, origin, vs, s_neg)))
+            o_pos = float(np.min(_sample_edt_trilinear(edt, origin, vs, s_pos)))
+            return min(o_neg, o_pos), max(o_neg, o_pos)
 
-        open_x = axis_openness(ax_x)
-        open_z = axis_openness(ax_z)
+        open_x, max_x = axis_openness(ax_x)
+        open_z, max_z = axis_openness(ax_z)
 
         chosen_ax: Optional[np.ndarray] = None
         if dims is not None and len(dims) == 3 and dims[0] > 0 and dims[2] > 0:
             dx_g, dz_g = float(dims[0]), float(dims[2])
-            if dx_g < 0.65 * dz_g and open_x >= 0.16:
+            if dx_g < 0.65 * dz_g and (open_x >= 0.16 or (dx_g < 0.35 * dz_g and max_x >= 0.16)):
                 chosen_ax = ax_x
-            elif dz_g < 0.65 * dx_g and open_z >= 0.16:
+            elif dz_g < 0.65 * dx_g and (open_z >= 0.16 or (dz_g < 0.35 * dx_g and max_z >= 0.16)):
                 chosen_ax = ax_z
             else:
                 if abs(open_x - open_z) > 0.15:
@@ -483,6 +490,51 @@ def _compute_gate_portals(
                     entry_pts.append(pre_en)
         if en is not None:
             entry_pts.append(en)
+        elif is_micro:
+            # Horizontal entry blocked (e.g. tilted-open hopper window glass!):
+            # Try a straight over-the-top centerline ramp strictly aligned with fly_dir so the drone
+            # approaches dead-center in X-Z and never swings sideways into the solid wall beside the window!
+            ramp_found = False
+            for dy_pre, d_pre, dy_lip, d_lip, dy_w, d_w in (
+                (+0.58, 0.92, +0.49, 0.46, +0.29, 0.20),
+                (+0.52, 0.85, +0.44, 0.42, +0.25, 0.18),
+                (+0.64, 1.00, +0.54, 0.50, +0.32, 0.22),
+            ):
+                pre_hi = gp - d_pre * fly_dir + np.array([0.0, dy_pre, 0.0], dtype=np.float64)
+                lip_hi = gp - d_lip * fly_dir + np.array([0.0, dy_lip, 0.0], dtype=np.float64)
+                wedge_hi = gp - d_w * fly_dir + np.array([0.0, dy_w, 0.0], dtype=np.float64)
+                c_pre = float(_sample_edt_trilinear(edt, origin, vs, pre_hi[None, :])[0])
+                c_lip = float(_sample_edt_trilinear(edt, origin, vs, lip_hi[None, :])[0])
+                c_w = float(_sample_edt_trilinear(edt, origin, vs, wedge_hi[None, :])[0])
+                if (
+                    c_pre >= 0.28
+                    and c_lip >= 0.16
+                    and c_w >= 0.14
+                    and _segment_clearance_ok(pre_hi, lip_hi, edt, origin, vs, 0.14)
+                    and _segment_clearance_ok(lip_hi, wedge_hi, edt, origin, vs, 0.12)
+                    and _segment_clearance_ok(wedge_hi, gp, edt, origin, vs, 0.12)
+                ):
+                    lead_hi = gp - 1.65 * fly_dir + np.array([0.0, dy_pre, 0.0], dtype=np.float64)
+                    if (
+                        float(_sample_edt_trilinear(edt, origin, vs, lead_hi[None, :])[0]) >= 0.35
+                        and _segment_clearance_ok(lead_hi, pre_hi, edt, origin, vs, 0.24)
+                    ):
+                        entry_pts.append(lead_hi)
+                    entry_pts.extend([pre_hi, lip_hi, wedge_hi])
+                    ramp_found = True
+                    break
+            if not ramp_found:
+                for dy_mid, d_mid, dy_pre, d_pre in ((+0.26, 0.24, +0.52, 0.85), (+0.22, 0.20, +0.46, 0.78)):
+                    mid_hi = gp - d_mid * fly_dir + np.array([0.0, dy_mid, 0.0], dtype=np.float64)
+                    pre_hi = gp - d_pre * fly_dir + np.array([0.0, dy_pre, 0.0], dtype=np.float64)
+                    if (
+                        float(_sample_edt_trilinear(edt, origin, vs, mid_hi[None, :])[0]) >= 0.15
+                        and float(_sample_edt_trilinear(edt, origin, vs, pre_hi[None, :])[0]) >= 0.28
+                        and _segment_clearance_ok(pre_hi, mid_hi, edt, origin, vs, 0.14)
+                        and _segment_clearance_ok(mid_hi, gp, edt, origin, vs, 0.14)
+                    ):
+                        entry_pts.extend([pre_hi, mid_hi])
+                        break
 
         ex = safe_anchor(+1.0, portal_offset, min_clr_req)
         if ex is not None:

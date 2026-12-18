@@ -27,9 +27,9 @@ python -m pip install -r prototypes/liftoff_coach/requirements.txt
 
 2. **Універсальний запуск автопілота на будь-якій відкритій у грі трасі (`--auto`):**
    - Відкрий будь-яку трасу в `Liftoff: Micro Drones`, обери режим польоту **`ACRO`** або **`LEVEL`** (клавіша **`A`** у Micro Drones).
-   - Запусти автопілот **ДО** натискання `R` (скрипт сам визначить відкриту карту з `Player.log`, витягне її 3D-колайдери й побудує маршрут, якщо його ще нема в кеші):
+   - Запусти автопілот **ДО** натискання `R` (скрипт сам визначить відкриту карту з `Player.log`, витягне її 3D-колайдери й динамічно розраховуватиме швидкість на кожній ділянці траси у реальному часі):
      ```powershell
-     python -m prototypes.liftoff_coach autopilot --game micro --auto --mode acro --assist 1.0 --speed 0.70
+     python -m prototypes.liftoff_coach autopilot --game micro --auto --mode acro
      ```
    - Клікни у вікно гри, натисни **`R`** (скинути дрон на старт) і тисни **`F9`** для старту / паузи автопілота, не виходячи з гри!
 

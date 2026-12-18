@@ -472,7 +472,7 @@ def build_profile_from_builtin_race(
                 ribbons=ribbons,
                 v_min=1.35 if is_micro else 4.0,
                 v_max=vmax_eff,
-                a_lat_max=4.6 if is_micro else 15.0,
+                a_lat_max=3.6 if is_micro else 15.0,
                 pathfinder_result=pf,
             )
 

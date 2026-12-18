@@ -6,6 +6,7 @@ from typing import Optional
 
 import numpy as np
 
+from .speed_planner import DynamicSpeedPlanner, FlightContext, SpeedPlanner
 from .telemetry import TelemetryFrame, quat_to_rot_matrix
 from .track_builder import TrackProfile
 
@@ -47,7 +48,7 @@ class ControllerParams:
     """Tunable parameters for the configurable Liftoff autopilot / coach."""
 
     flight_mode: str = "acro"        # "acro" (rate sticks) or "level" (angle sticks)
-    speed_scale: float = 0.35        # 0.2 (beginner) .. 1.0 (full racing pace)
+    speed_scale: float = 1.0         # 1.0 = full AUTO dynamic physics; <1.0 = softer beginner pace ceiling above v_min
     assist_level: float = 0.5        # 0.0 (pure coach) .. 1.0 (full autopilot mix for vJoy)
     hover_throttle: float = 0.52     # Calibrated at liftoff (~0.52 for BeeBrainBL, ~0.32 for 5")
     auto_hover: bool = False         # Disabled noisy ay-estimator; liftoff capture + alt I-term is rock-solid
@@ -108,6 +109,7 @@ class GuidanceOutput:
     mixed_sticks: np.ndarray         # Blended pilot + autopilot sticks via assist_level
     desired_rates_dps: np.ndarray    # [pitch_dps, roll_dps, yaw_dps]
     hint_text: str
+    speed_reason: str = "open"       # Live limiting factor from SpeedPlanner ("open", "corner", "tight", "flow", "brake")
 
 
 def _wrap_angle_rad(angle: float) -> float:
@@ -117,9 +119,20 @@ def _wrap_angle_rad(angle: float) -> float:
 class AutopilotController:
     """Geometric cascaded controller + smooth Acro/Level stick coach for Liftoff 3D tracks."""
 
-    def __init__(self, track: TrackProfile, params: Optional[ControllerParams] = None) -> None:
+    def __init__(
+        self,
+        track: TrackProfile,
+        params: Optional[ControllerParams] = None,
+        speed_planner: Optional[SpeedPlanner] = None,
+    ) -> None:
         self.track = track
         self.params = params or ControllerParams()
+        is_micro = self.params.max_lookahead_m <= 5.0
+        self.speed_planner: SpeedPlanner = (
+            speed_planner
+            if speed_planner is not None
+            else DynamicSpeedPlanner.create_default(track, is_micro=is_micro)
+        )
         self._last_idx: Optional[int] = None
         self._ema_sticks: Optional[np.ndarray] = None
         self._learned_hover: float = float(self.params.hover_throttle)
@@ -133,6 +146,7 @@ class AutopilotController:
         self._alt_int = 0.0
         self._prev_ts = None
         self._prev_vy = None
+        self.speed_planner.reset()
 
     def _find_closest_index(self, pos: np.ndarray) -> int:
         pts = self.track.positions
@@ -193,18 +207,31 @@ class AutopilotController:
         target_y_now = max(float(closest_pos[1]), p.min_alt_m)
         alt_err = float(target_y_now - frame.pos[1])
 
-        # Difficulty-adaptive speed target + dynamic cross-track precision brake:
-        # Easy open sections run full speed_scale (up to 100% MAX!), while if the drone drifts
-        # off-center approaching a tight/hard section, smoothly trim speed until re-centered!
-        v_base = float(self.track.target_speeds[idx])
-        v_target_mag = v_base * p.speed_scale
-        # Check upcoming minimum speed 1.2m ahead so we start respecting hard sections proactively
-        ahead_check_idx = self._index_ahead_by_distance(idx, 1.2 if p.max_lookahead_m <= 5.0 else 4.0)
-        v_ahead_base = float(self.track.target_speeds[ahead_check_idx])
-        if min(v_base, v_ahead_base) < (3.2 if p.max_lookahead_m <= 5.0 else 8.0):
-            err_excess = max(0.0, cross_err - (0.18 if p.max_lookahead_m <= 5.0 else 0.50))
-            if err_excess > 0.0:
-                v_target_mag /= (1.0 + 2.2 * err_excess)
+        # Compute clean frame delta-t (reset dynamic speed S-curve automatically if drone resets in-game!)
+        dt_ctrl = 0.0
+        if self._prev_ts is not None:
+            raw_dt = frame.timestamp - self._prev_ts
+            if raw_dt < -0.5:
+                self.speed_planner.reset()
+            elif 0.002 < raw_dt < 0.25:
+                dt_ctrl = raw_dt
+
+        # Dynamic real-time speed planning (SOLID SpeedPlanner strategy: curvature + 3D clearance
+        # + vertical slope + forward braking horizon + closed-loop alignment flow + S-curve jerk limit)
+        is_micro = p.max_lookahead_m <= 5.0
+        tangent_ahead_idx = self._index_ahead_by_distance(idx, 0.85 if is_micro else 2.8)
+        speed_ctx = FlightContext(
+            idx=idx,
+            frame=frame,
+            cross_track_err_m=cross_err,
+            alt_err_m=alt_err,
+            horizon_min_speed_ms=0.0,
+            path_tangent_ahead=self.track.tangents[tangent_ahead_idx],
+            pace_scale=p.speed_scale,
+            dt=dt_ctrl,
+        )
+        speed_dec = self.speed_planner.compute_target_speed(speed_ctx)
+        v_target_mag = speed_dec.target_speed_ms
 
         lookahead_m = float(
             np.clip(
@@ -214,8 +241,8 @@ class AutopilotController:
             )
         )
         # Shorten lookahead right inside ultra-tight precision gates so drone tracks the centerline dead-on
-        if min(v_base, v_ahead_base) < (2.2 if p.max_lookahead_m <= 5.0 else 6.0):
-            lookahead_m = min(lookahead_m, 0.70 if p.max_lookahead_m <= 5.0 else 2.8)
+        if min(speed_dec.raw_envelope_ms, speed_dec.horizon_min_ms) < (2.2 if is_micro else 6.0):
+            lookahead_m = min(lookahead_m, 0.70 if is_micro else 2.8)
         tgt_idx = self._index_ahead_by_distance(idx, lookahead_m)
         p_target = self.track.positions[tgt_idx].copy()
         p_target[1] = max(float(p_target[1]), p.min_alt_m)
@@ -311,8 +338,8 @@ class AutopilotController:
                     if 0.10 <= hover_sample <= 0.65:
                         self._learned_hover = 0.96 * self._learned_hover + 0.04 * hover_sample
                 # Conditional altitude integral + slow battery-sag hover adaptation:
-                # Never winds negative during climbs, while slowly raising _learned_hover as 1S LiPo sags!
-                if frame.sticks[0] > 0.15:
+                # Only update when genuinely airborne (never wind up while waiting stationary on the spawn pad!)
+                if frame.sticks[0] > 0.15 and (frame.speed > 0.15 or abs(frame.vel[1]) > 0.10):
                     if alt_err * self._alt_int < 0.0:
                         self._alt_int *= max(0.0, 1.0 - 8.0 * dt)
                     elif abs(alt_err) < 0.30 and abs(frame.vel[1]) < 0.45:
@@ -400,6 +427,7 @@ class AutopilotController:
             mixed_sticks=mixed,
             desired_rates_dps=des_rates,
             hint_text=hint,
+            speed_reason=speed_dec.limiting_factor,
         )
 
     def compute_to_point(self, frame: TelemetryFrame, target_pos: np.ndarray, max_tilt_deg: float = 20.0) -> np.ndarray:

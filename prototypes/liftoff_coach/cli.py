@@ -19,6 +19,7 @@ from .builtin_extractor import (
 from .config import TRACKS_OUTPUT_DIR, get_game_profiles, install_telemetry_config
 from .controller import ControllerParams
 from .overlay import GhostSticksOverlay
+from .speed_planner import DynamicSpeedPlanner
 from .telemetry import UdpTelemetryReceiver
 from .track_builder import (
     TrackProfile,
@@ -394,11 +395,13 @@ def cmd_autopilot(args: argparse.Namespace) -> int:
         max_yaw_dps=140.0 if is_micro else 180.0,
         angle_deadzone_deg=0.0,
     )
+    speed_planner = DynamicSpeedPlanner.create_default(track, is_micro=is_micro)
+    speed_desc = "AUTO (dynamic)" if args.speed >= 0.999 else f"AUTO (pace {int(args.speed * 100)}%)"
     console.print(
         f"[bold green]Starting Configurable Autopilot[/bold green] on '{track.name}' "
-        f"(mode={args.mode}, assist={int(args.assist*100)}%, speed={int(args.speed*100)}%, UDP {port})"
+        f"(mode={args.mode}, assist={int(args.assist*100)}%, speed={speed_desc}, UDP {port})"
     )
-    app = VirtualAutopilotApp(track=track, port=port, params=params)
+    app = VirtualAutopilotApp(track=track, port=port, params=params, speed_planner=speed_planner)
     app.run()
     return 0
 
@@ -492,7 +495,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_auto.add_argument("--port", type=int, default=None)
     p_auto.add_argument("--mode", choices=["acro", "level"], default="level", help="Match Liftoff flight mode")
     p_auto.add_argument("--assist", type=float, default=1.0, help="Autopilot mix 0.0 (manual) .. 1.0 (full autopilot)")
-    p_auto.add_argument("--speed", type=float, default=0.35, help="Pace multiplier 0.2..1.0")
+    p_auto.add_argument("--speed", type=float, default=1.0, help="Dynamic speed pace ceiling 0.2..1.0 (default: 1.0 = full AUTO)")
     p_auto.add_argument("--hover", type=float, default=None)
     p_auto.set_defaults(func=cmd_autopilot)
 

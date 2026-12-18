@@ -368,7 +368,7 @@ def build_profile_from_planned_positions(
     pos = np.asarray(positions, dtype=np.float64)
     is_micro_scale = v_max <= 14.0
     a_accel = 7.5 if is_micro_scale else 18.0
-    a_brake = 3.2 if is_micro_scale else 10.5
+    a_brake = 2.3 if is_micro_scale else 10.5
 
     arc, tangents, curvatures, speeds = _compute_geometry_and_speeds(
         pos,
@@ -399,25 +399,17 @@ def build_profile_from_planned_positions(
     else:
         clr_arr = None
 
-    # 3. Extra lookahead safety margin: smooth minimum over ±1 sample so a single narrow gate center
-    #    is preceded by a calm precision zone, then run exact asymmetric braking/acceleration passes!
-    n = len(speeds)
-    if n >= 3:
-        s_pad = np.pad(speeds, (1, 1), mode="wrap" if closed_loop else "edge")
-        speeds = np.minimum(speeds, np.minimum(s_pad[:-2], s_pad[2:]))
-
-    for _ in range(2 if closed_loop else 1):
-        # Backward early-braking pass (realistic a_brake so drone arrives ALREADY slowed down!)
-        for i in range(n - 2, -1, -1):
-            ds = max(arc[i + 1] - arc[i], 1e-4)
-            speeds[i] = min(speeds[i], math.sqrt(speeds[i + 1] ** 2 + 2.0 * a_brake * ds))
-        # Forward full-punch acceleration pass on easy exits
-        for i in range(1, n):
-            ds = max(arc[i] - arc[i - 1], 1e-4)
-            speeds[i] = min(speeds[i], math.sqrt(speeds[i - 1] ** 2 + 2.0 * a_accel * ds))
-        if closed_loop:
-            v_wrap = min(speeds[0], speeds[-1])
-            speeds[0] = speeds[-1] = v_wrap
+    # 3. Anti-sawtooth smooth kinematic envelope (shared with DynamicSpeedPlanner — DRY + SRP!)
+    from .speed_planner import solve_smooth_speed_envelope
+    speeds = solve_smooth_speed_envelope(
+        raw_caps=speeds,
+        arc_lengths=arc,
+        closed_loop=closed_loop,
+        a_accel=a_accel,
+        a_brake=a_brake,
+        v_min=v_min,
+        smooth_window_m=0.70 if is_micro_scale else 2.0,
+    )
 
     return TrackProfile(
         name=name,

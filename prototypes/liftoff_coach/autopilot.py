@@ -13,6 +13,7 @@ from typing import List, Optional, Tuple
 import numpy as np
 
 from .controller import AutopilotController, ControllerParams, GuidanceOutput
+from .speed_planner import SpeedPlanner
 from .telemetry import TelemetryFrame, UdpTelemetryReceiver
 from .track_builder import TrackProfile
 
@@ -98,6 +99,7 @@ class VirtualAutopilotApp:
         track: TrackProfile,
         port: int = 9002,
         params: Optional[ControllerParams] = None,
+        speed_planner: Optional[SpeedPlanner] = None,
     ) -> None:
         try:
             import vgamepad as vg
@@ -112,7 +114,7 @@ class VirtualAutopilotApp:
         self.gamepad = vg.VX360Gamepad()
         self.track = track
         self.params = params or ControllerParams()
-        self.controller = AutopilotController(track, self.params)
+        self.controller = AutopilotController(track, self.params, speed_planner=speed_planner)
         self.radio = PhysicalRadioReader()
         self.receiver = UdpTelemetryReceiver(port=port, on_frame=self._on_telemetry)
 
@@ -123,6 +125,8 @@ class VirtualAutopilotApp:
         self._last_cmd = np.array([0.0, 0.0, 0.0, 0.0], dtype=np.float64)
         self._flight_log: List[list] = []
         self._log_path = Path(__file__).resolve().parent / "logs" / "last_flight.csv"
+        self._last_log_flush_t: float = 0.0
+        self._last_log_flushed_len: int = 0
 
         # Stuck / dead-end corner recovery + self-learning obstacle avoidance state
         self._stuck_since: Optional[float] = None
@@ -194,8 +198,8 @@ class VirtualAutopilotApp:
         self.assist_slider.set(int(self.params.assist_level * 100))
         self.assist_slider.grid(row=0, column=1, padx=6)
 
-        # Speed slider
-        tk.Label(sframe, text="Темп польоту (20% — 100%):", bg="#0f172a", fg="#e2e8f0", font=("Segoe UI", 9)).grid(row=1, column=0, sticky="w")
+        # Dynamic pace ceiling slider (100% = full AUTO dynamic physics)
+        tk.Label(sframe, text="Динаміка (100% = АВТО):", bg="#0f172a", fg="#e2e8f0", font=("Segoe UI", 9)).grid(row=1, column=0, sticky="w")
         self.speed_slider = tk.Scale(
             sframe, from_=20, to=100, orient="horizontal", bg="#0f172a", fg="#38bdf8",
             troughcolor="#1e293b", highlightthickness=0, length=180, command=self._on_speed,
@@ -262,7 +266,10 @@ class VirtualAutopilotApp:
                 self._spawn_pos = None
                 self._airborne = False
                 self._left_spawn = False
+                self._save_flight_log()
                 self._flight_log.clear()
+                self._last_log_flushed_len = 0
+                self._last_log_flush_t = time.monotonic()
                 self.btn_var.set("⏸ ПАУЗА (0% ГАЗУ) [F9]")
                 self.start_btn.configure(bg="#dc2626")
             else:
@@ -272,7 +279,7 @@ class VirtualAutopilotApp:
                 self.start_btn.configure(bg="#16a34a")
 
     def _save_flight_log(self) -> None:
-        if len(self._flight_log) < 5:
+        if len(self._flight_log) < 5 or len(self._flight_log) == self._last_log_flushed_len:
             return
         self._log_path.parent.mkdir(parents=True, exist_ok=True)
         header = [
@@ -281,11 +288,18 @@ class VirtualAutopilotApp:
             "progress_pct", "cross_err", "alt_err", "learned_hover",
             "out_T", "out_Y", "out_P", "out_R",
             "in_T", "in_Y", "in_P", "in_R",
+            "v_target", "speed_reason",
         ]
-        with self._log_path.open("w", newline="", encoding="utf-8") as f:
-            w = csv.writer(f)
-            w.writerow(header)
-            w.writerows(self._flight_log)
+        try:
+            with self._log_path.open("w", newline="", encoding="utf-8") as f:
+                w = csv.writer(f)
+                w.writerow(header)
+                w.writerows(self._flight_log)
+            self._last_log_flushed_len = len(self._flight_log)
+            self._last_log_flush_t = time.monotonic()
+        except OSError:
+            # Never let a transient Windows file lock (antivirus / editor) break F9 pause!
+            pass
 
     def _send_neutral(self) -> None:
         y_zero = 0.0 if self.xbox_center_zero else -1.0
@@ -332,22 +346,27 @@ class VirtualAutopilotApp:
             if self._spawn_pos is None:
                 self._spawn_pos = frame.pos.copy()
 
-            # Detect genuine liftoff promptly (prevents 2.6m takeoff rocket jump!)
+            # Detect genuine liftoff promptly (prevents takeoff rocket jump!)
             dist_from_spawn = float(np.linalg.norm(frame.pos - self._spawn_pos))
             if not self._airborne:
                 if frame.vel[1] > 0.12 or dist_from_spawn > 0.10:
                     self._airborne = True
-                    # Calibrate hover directly from Liftoff's real post-deadzone in_T (frame.sticks[0])!
-                    if 0.20 < frame.sticks[0] < 0.80:
-                        self.controller._learned_hover = float(frame.sticks[0] * 0.98)
+                    # Only calibrate hover from in_T on a gentle liftoff (never from a high-throttle jump!)
+                    if 0.25 < frame.sticks[0] < 0.62 and frame.vel[1] < 0.35:
+                        self.controller._learned_hover = float(frame.sticks[0] * 0.96)
+                    else:
+                        self.controller._learned_hover = float(self.params.hover_throttle)
                     self.controller._alt_int = 0.0
                 else:
+                    # Keep learned_hover clean while sitting on the spawn pad before liftoff
+                    self.controller._learned_hover = float(self.params.hover_throttle)
+                    self.controller._alt_int = 0.0
                     # Clean takeoff ramp: 0.30s zero throttle (arms Liftoff), then gentle vertical ramp -> liftoff!
                     elapsed = now - self._arm_start_time
                     if elapsed < 0.30:
                         thr_ramp = 0.0
                     else:
-                        thr_ramp = min(0.60, (elapsed - 0.30) * 0.32)
+                        thr_ramp = min(0.58, (elapsed - 0.30) * 0.30)
                     pitch_ramp = (0.04 if thr_ramp > 0.45 else 0.0) if self.params.flight_mode.lower() == "level" else 0.0
                     auto_cmd = np.array([thr_ramp, 0.0, pitch_ramp, 0.0], dtype=np.float64)
                     self._stuck_since = None
@@ -379,7 +398,8 @@ class VirtualAutopilotApp:
                         self._unstuck_target = self.track.positions[idx_back].copy()
                         # On Retry 2+, target slightly higher (+0.45m) to pop cleanly off a ground mat or edge snag
                         if self._stuck_retries >= 2:
-                            self._unstuck_target[1] = min(1.8, max(self._unstuck_target[1], float(frame.pos[1]) + 0.55))
+                            max_y_safe = float(np.max(self.track.positions[:, 1])) + 0.8
+                            self._unstuck_target[1] = min(max_y_safe, max(self._unstuck_target[1], float(frame.pos[1]) + 0.45))
                         self.controller._last_idx = idx_back
                         if "3d_astar" not in (self.track.source or ""):
                             for off in range(-6, 10):
@@ -397,7 +417,7 @@ class VirtualAutopilotApp:
                     unhook_pt = frame.pos + np.array([0.8 * self._unstuck_side, -0.1, 0.8 * self._unstuck_side])
                     if self._unstuck_target is not None:
                         unhook_pt = self._unstuck_target.copy()
-                        unhook_pt[1] = max(0.20, float(frame.pos[1]) - 0.10)
+                        unhook_pt[1] = max(self.params.min_alt_m, float(frame.pos[1]) - 0.10)
                     auto_cmd = self.controller.compute_to_point(frame, unhook_pt, max_tilt_deg=16.0)
                     auto_cmd[0] = max(0.32, self.controller._learned_hover - 0.07)
                 elif self._unstuck_target is not None:
@@ -429,6 +449,7 @@ class VirtualAutopilotApp:
                 round(out.progress_pct, 2), round(out.cross_track_err_m, 3), round(out.alt_err_m, 3), round(self.controller._learned_hover, 4),
                 round(float(self._last_cmd[0]), 3), round(float(self._last_cmd[1]), 3), round(float(self._last_cmd[2]), 3), round(float(self._last_cmd[3]), 3),
                 round(float(frame.sticks[0]), 3), round(float(frame.sticks[1]), 3), round(float(frame.sticks[2]), 3), round(float(frame.sticks[3]), 3),
+                round(float(out.target_speed_ms), 2), out.speed_reason,
             ])
 
     def _ui_tick(self) -> None:
@@ -446,14 +467,19 @@ class VirtualAutopilotApp:
             active = self._active
             cmd = self._last_cmd.copy()
             in_s = self._last_in_sticks.copy()
+            if active and (time.monotonic() - self._last_log_flush_t) >= 1.5:
+                try:
+                    self._save_flight_log()
+                except Exception:
+                    pass
 
         if out is None:
             self.status_var.set(f"Траса: {self.track.name} | Очікування UDP ({self.receiver.port})...")
         else:
             state = "АКТИВНИЙ" if active else "ПАУЗА"
             self.status_var.set(
-                f"{state} | {out.progress_pct:4.0f}% | ΔH={out.alt_err_m:+.1f}м | Відх={out.cross_track_err_m:3.1f}м | "
-                f"Hov={self.controller._learned_hover:.2f} | {self.receiver.hz:3.0f}Hz"
+                f"{state} | {out.progress_pct:3.0f}% | V={out.target_speed_ms:3.1f}м/с [{out.speed_reason}] | "
+                f"ΔH={out.alt_err_m:+.1f}м | Відх={out.cross_track_err_m:3.1f}м | {self.receiver.hz:3.0f}Hz"
             )
             self.hint_var.set(out.hint_text)
 
@@ -473,4 +499,14 @@ class VirtualAutopilotApp:
         self._send_neutral()
         self.receiver.start()
         self._ui_tick()
-        self.root.mainloop()
+        try:
+            self.root.mainloop()
+        finally:
+            with self._lock:
+                self._active = False
+                self._send_neutral()
+                try:
+                    self._save_flight_log()
+                except Exception:
+                    pass
+            self.receiver.stop()
